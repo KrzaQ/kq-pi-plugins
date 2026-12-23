@@ -4,16 +4,13 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { after, before, describe, test } from "node:test";
+import { after, describe, test } from "node:test";
+import { cleanUp, model } from "../../testing/fake-model.mjs";
 
 const EXTENSION = process.env.EXTENSION ?? join(import.meta.dirname, "../index.ts");
-const servers = [];
-const dirs = [];
 let unique = process.pid * 1000;
 /** A sleep that `alive` can find again: the fraction is the marker. */
 const marker = () => `${++unique}`;
@@ -30,56 +27,6 @@ async function gone(mark, ms = 6000) {
 async function appears(mark, ms = 15000) {
 	for (const end = Date.now() + ms; Date.now() < end; await wait(50)) if (alive(mark).length > 0) return true;
 	return false;
-}
-
-/** Each step is a text answer, or a list of [tool, input]. A function gets the request's messages. */
-async function model(steps) {
-	const requests = [];
-	const server = createServer(async (request, response) => {
-		let body = "";
-		for await (const chunk of request) body += chunk;
-		const { messages } = JSON.parse(body);
-		const index = requests.push(messages) - 1;
-		let step = steps[index] ?? "no more steps";
-		if (typeof step === "function") step = await step(messages);
-		const delta =
-			typeof step === "string"
-				? { role: "assistant", content: step }
-				: {
-						role: "assistant",
-						tool_calls: step.map(([name, input], i) => ({
-							index: i,
-							id: `call_${index}_${i}`,
-							type: "function",
-							function: { name, arguments: JSON.stringify(input) },
-						})),
-					};
-		const chunk = (choice) =>
-			`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 0, model: "fake", choices: [{ index: 0, ...choice }] })}\n\n`;
-		response.writeHead(200, { "content-type": "text/event-stream" });
-		response.write(chunk({ delta, finish_reason: null }));
-		response.write(chunk({ delta: {}, finish_reason: typeof step === "string" ? "stop" : "tool_calls" }));
-		response.end("data: [DONE]\n\n");
-	});
-	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-	servers.push(server);
-	const agentDir = mkdtempSync(join(tmpdir(), "pi-tasks-test-"));
-	dirs.push(agentDir);
-	const fake = { id: "fake", name: "fake", input: ["text"], contextWindow: 100000, maxTokens: 1000 };
-	writeFileSync(
-		join(agentDir, "models.json"),
-		JSON.stringify({
-			providers: {
-				fake: {
-					baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
-					api: "openai-completions",
-					apiKey: "none",
-					models: [fake],
-				},
-			},
-		}),
-	);
-	return { requests, agentDir };
 }
 
 function start(agentDir, args, env = {}) {
@@ -112,10 +59,7 @@ const textOf = (message) =>
 	typeof message.content === "string" ? message.content : message.content.map((part) => part.text ?? "").join("");
 const last = (messages) => textOf(messages.at(-1));
 
-after(() => {
-	for (const server of servers) server.close();
-	for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
-});
+after(cleanUp);
 
 describe("tasks", { concurrency: 8 }, () => {
 	test("a short command works as before", async () => {
