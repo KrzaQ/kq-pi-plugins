@@ -10,6 +10,9 @@
  *   - Chain: { chain: [{ agent: "name", task: "... {previous} ..." }, ...] }
  *
  * Uses JSON mode to capture structured output from subagents.
+ *
+ * This is pi's example extension. The only change is that it offers each
+ * subagent to the viewer plugin. `viewer/index.ts` describes that interface.
  */
 
 import { spawn } from "node:child_process";
@@ -23,6 +26,7 @@ import {
 	CONFIG_DIR_NAME,
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
+	type EventBus,
 	type ExtensionAPI,
 	formatReadLineRange,
 	getAgentDir,
@@ -359,7 +363,10 @@ function createUnstartedResult(
 	};
 }
 
+let nextViewerId = 1;
+
 async function runSingleAgent(
+	events: EventBus,
 	dispatchDefaults: DispatchDefaults,
 	resolvedAgent: ResolvedAgent,
 	agentName: string,
@@ -417,6 +424,23 @@ async function runSingleAgent(
 		});
 	};
 
+	let stopProcess: (() => void) | undefined;
+	let stoppedByUser = false;
+	const viewerItem = {
+		id: `s${nextViewerId++}`,
+		kind: "subagent",
+		title: `${agentName}: ${task}`,
+		cwd: effectiveCwd,
+		startedAt: Date.now(),
+		endedAt: undefined as number | undefined,
+		outcome: undefined as string | undefined,
+		stop: () => {
+			stoppedByUser = true;
+			stopProcess?.();
+		},
+	};
+	events.emit("viewer:add", viewerItem);
+
 	try {
 		if (agent.systemPrompt.trim()) {
 			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
@@ -450,6 +474,7 @@ async function runSingleAgent(
 				} catch {
 					return;
 				}
+				events.emit("viewer:event", { item: viewerItem, event });
 				if (event.type !== "message_end") return;
 				const eventMessage = event.message;
 				if (
@@ -530,6 +555,8 @@ async function runSingleAgent(
 				finish({ code: null, signal: null, spawnError: error });
 			});
 
+			stopProcess = abortProcess;
+			if (stoppedByUser) abortProcess();
 			if (signal) {
 				if (signal.aborted) abortProcess();
 				else signal.addEventListener("abort", abortProcess, { once: true });
@@ -541,6 +568,7 @@ async function runSingleAgent(
 
 		if (wasAborted) {
 			currentResult.status = "aborted";
+			if (stoppedByUser) currentResult.errorMessage = "The user stopped this subagent";
 			currentResult.errorMessage ||= "Subagent was aborted";
 		} else if (outcome.spawnError) {
 			currentResult.status = "failed";
@@ -560,6 +588,8 @@ async function runSingleAgent(
 		}
 		return currentResult;
 	} finally {
+		viewerItem.endedAt = Date.now();
+		viewerItem.outcome = currentResult.status === "running" ? "failed" : currentResult.status;
 		if (tmpPromptPath) {
 			try {
 				fs.unlinkSync(tmpPromptPath);
@@ -728,6 +758,7 @@ export default function (pi: ExtensionAPI) {
 						: undefined;
 
 					const result = await runSingleAgent(
+						pi.events,
 						dispatchDefaults,
 						resolvedChain[i],
 						step.agent,
@@ -813,6 +844,7 @@ export default function (pi: ExtensionAPI) {
 
 				const results = await mapWithConcurrencyLimit(params.tasks, MAX_CONCURRENCY, async (t, index) => {
 					const result = await runSingleAgent(
+						pi.events,
 						dispatchDefaults,
 						resolvedTasks[index],
 						t.agent,
@@ -855,6 +887,7 @@ export default function (pi: ExtensionAPI) {
 
 			if (params.agent && params.task && resolvedSingle) {
 				const result = await runSingleAgent(
+					pi.events,
 					dispatchDefaults,
 					resolvedSingle,
 					params.agent,
