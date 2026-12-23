@@ -10,6 +10,7 @@
  *   what is left, and gives the results to the agent for one more turn. A task
  *   with `stop_on_finish` is stopped instead of joined.
  * - No task outlives pi. A guard process stops them when pi is killed.
+ * - The viewer plugin, when it is there, shows the output of a task live.
  *
  * pi's own bash tool still runs every command, so its output format, its
  * truncation and its `timeout` stay the same. The tool keeps the name `bash`,
@@ -233,6 +234,25 @@ export default function (pi: ExtensionAPI) {
 		].join("\n");
 	}
 
+	/** Offers the task to the viewer plugin. `viewer/index.ts` describes the item. */
+	function offerToViewer(task: Task, cwd: string): void {
+		pi.events.emit("viewer:add", {
+			id: task.id,
+			kind: "task",
+			title: task.command,
+			cwd,
+			startedAt: task.startedAt,
+			get endedAt() {
+				return task.endedAt;
+			},
+			get outcome() {
+				return task.outcome;
+			},
+			logPath: task.logPath,
+			stop: () => void stop(task, "the user stopped it"),
+		});
+	}
+
 	const message = (task: Task) => ({ customType: "background-task", content: report(task), display: true });
 
 	function showStatus(): void {
@@ -347,6 +367,7 @@ export default function (pi: ExtensionAPI) {
 
 			signal?.removeEventListener("abort", onAbort);
 			task.background = true;
+			offerToViewer(task, ctx.cwd);
 			showStatus();
 			const output = task.tail.trim();
 			const text = [
