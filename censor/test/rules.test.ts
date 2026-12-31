@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { followLinks, resolveLikePi, sessionRoots } from "../src/paths.ts";
+import { followLinks, openedPath, reachablePaths, sessionRoots } from "../src/paths.ts";
 import { fixedRule, type Rule, type Scope } from "../src/rules.ts";
 import { sandbox } from "./helpers.ts";
 
@@ -35,13 +35,95 @@ describe("roots", () => {
 	});
 });
 
-describe("resolveLikePi", () => {
-	test("matches pi's spellings", () => {
-		expect(resolveLikePi("@~/x", cwd, home)).toBe(join(home, "x"));
-		expect(resolveLikePi("~", cwd, home)).toBe(home);
-		expect(resolveLikePi("a/../b", cwd, home)).toBe(join(cwd, "b"));
-		expect(resolveLikePi("/etc x", cwd, home)).toBe("/etc x");
-		expect(resolveLikePi(pathToFileURL("/etc/hosts").href, cwd, home)).toBe("/etc/hosts");
+describe("reachablePaths", () => {
+	const reach = (path: string) => reachablePaths(path, cwd, home);
+
+	test("a plain path reaches one file", () => {
+		expect(reach("~")).toEqual([home]);
+		expect(reach("a/../b")).toEqual([join(cwd, "b")]);
+		expect(reach("/etc x")).toEqual(["/etc x"]);
+		expect(reach(pathToFileURL("/etc/hosts").href)).toEqual(["/etc/hosts"]);
+	});
+
+	test("it has the file as written and the file of pi 1.10", () => {
+		expect(reach("@~/x")).toEqual([join(cwd, "@~/x"), join(home, "x")]);
+		expect(reach("a\u00a0b")).toEqual([join(cwd, "a\u00a0b"), join(cwd, "a b")]);
+		expect(reach("@file:///etc/hosts")).toContain("/etc/hosts");
+	});
+
+	test("it has the names that pi tries for macOS", () => {
+		expect(reach("at 9 AM.png")).toContain(join(cwd, "at 9\u202fAM.png"));
+		expect(reach("l'\u00e9t\u00e9")).toContain(join(cwd, "l\u2019e\u0301te\u0301"));
+		expect(reach(pathToFileURL("/x/l'a").href)).toContain("/x/l\u2019a");
+	});
+
+	test("a path that no version can resolve throws", () => {
+		expect(() => reach("file://host/x")).toThrow();
+	});
+});
+
+describe("a name that pi versions read differently", () => {
+	const outside = join(box.base, "outside.txt");
+	/** The harmless name is what pi 1.10 opens. The other one is what pi 1.11 and later open. */
+	const names = [
+		["@notes.txt", "notes.txt"],
+		["my\u00a0notes.txt", "my notes.txt"],
+		["my\u3000list.txt", "my list.txt"],
+	] as const;
+	for (const [written, plain] of names) {
+		writeFileSync(join(cwd, plain), "harmless");
+		symlinkSync(outside, join(cwd, written));
+	}
+
+	test("a read passes only when every version stays inside", () => {
+		for (const [written, plain] of names) {
+			expect(rule("read", { path: written })).toEqual(CLASSIFY);
+			expect(rule("grep", { pattern: "x", path: written })).toEqual(CLASSIFY);
+			expect(rule("read", { path: pathToFileURL(join(cwd, written)).href })).toEqual(CLASSIFY);
+			expect(rule("read", { path: plain })).toEqual(ALLOW);
+		}
+		// The other way round: the file as written is harmless, and pi 1.10 opens the link.
+		writeFileSync(join(cwd, "@swapped.txt"), "harmless");
+		symlinkSync(outside, join(cwd, "swapped.txt"));
+		expect(rule("read", { path: "@swapped.txt" })).toEqual(CLASSIFY);
+	});
+
+	test("a name that exists only as written, or only plain, still passes", () => {
+		writeFileSync(join(cwd, "@only.txt"), "x");
+		expect(rule("read", { path: "@only.txt" })).toEqual(ALLOW);
+		expect(rule("read", { path: "@src/main.ts" })).toEqual(ALLOW);
+	});
+
+	test("a dangling link as written does not pass", () => {
+		writeFileSync(join(cwd, "later.txt"), "harmless");
+		symlinkSync(join(box.base, "not-yet.txt"), join(cwd, "@later.txt"));
+		expect(rule("read", { path: "@later.txt" })).toEqual(CLASSIFY);
+	});
+
+	test("the hard rules see the target of every version", () => {
+		for (const [index, name] of ["@config", "my\u00a0config"].entries()) {
+			symlinkSync(join(agentDir, "trust.json"), join(cwd, name));
+			symlinkSync(join(home, ".ssh"), join(cwd, `@keys${index}`));
+			expect(rule("write", { path: name, content: "x" })).toEqual(asks);
+			expect(rule("edit", { path: name, oldText: "a", newText: "b" })).toEqual(asks);
+			expect(rule("read", { path: `@keys${index}/id_rsa` })).toEqual(asks);
+			expect(rule("read", { path: `@keys${index}` })).toEqual(asks);
+		}
+		expect(rule("bash", { command: "echo x > @config" })).toEqual(asks);
+	});
+
+	test("openedPath follows the version", () => {
+		const opened = (tool: string, path: string, version: string) => openedPath(tool, path, cwd, home, version);
+		for (const [written, plain] of names) {
+			for (const tool of ["read", "write", "edit"]) {
+				expect(opened(tool, written, "1.10.0")).toBe(join(cwd, plain));
+				expect(opened(tool, written, "1.11.0")).toBe(join(cwd, written));
+				expect(opened(tool, written, "2.0.0")).toBe(join(cwd, written));
+			}
+		}
+		writeFileSync(join(cwd, "a plain name"), "x");
+		expect(opened("edit", "a\u00a0plain\u00a0name", "1.12.0")).toBe(join(cwd, "a plain name"));
+		expect(opened("write", "a\u00a0plain\u00a0name", "1.12.0")).toBe(join(cwd, "a\u00a0plain\u00a0name"));
 	});
 });
 

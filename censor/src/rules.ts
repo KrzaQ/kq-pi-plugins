@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { bashHardRule } from "./bash.ts";
-import { followLinks, isInRoots, isInside, resolveLikePi } from "./paths.ts";
+import { followLinks, isInRoots, isInside, mayExist, reachablePaths } from "./paths.ts";
 
 /** `by: "hint"` marks an allow that rests on the tool's own claim to be read-only. */
 export type Rule = { kind: "allow"; by?: "hint" } | { kind: "ask"; reason: string } | { kind: "classify" };
@@ -132,15 +132,13 @@ function changesLoaderKeys(path: string, tool: string, input: Record<string, unk
 	}
 }
 
-/** The path and the file it reaches. Both can match a rule. */
-function spellings(raw: string, scope: Scope, protection: Protection): string[] {
-	const path = resolveLikePi(raw, scope.cwd, protection.home);
-	const real = followLinks(path);
-	return real === path ? [path] : [path, real];
+/** The paths and the files they reach through links. All of them can match a rule. */
+function spellings(paths: readonly string[]): Set<string> {
+	return new Set(paths.flatMap((path) => [path, followLinks(path)]));
 }
 
 function writeRule(tool: string, raw: string, input: Record<string, unknown>, scope: Scope, protection: Protection): Rule {
-	for (const path of spellings(raw, scope, protection)) {
+	for (const path of spellings(reachablePaths(raw, scope.cwd, protection.home))) {
 		const reason = protectedReason(path, protection) ?? sensitiveReason(path, protection);
 		if (reason) return { kind: "ask", reason };
 		if (isInstructions(path)) return { kind: "ask", reason: "it changes an instruction file" };
@@ -159,15 +157,17 @@ function globEscapes(glob: string): boolean {
 function readRule(tool: string, input: Record<string, unknown>, scope: Scope, protection: Protection): Rule {
 	const raw = input.path ?? ".";
 	if (typeof raw !== "string") return CLASSIFY;
-	const paths = spellings(raw, scope, protection);
+	const paths = reachablePaths(raw, scope.cwd, protection.home);
 	// The `grep` pattern is text to search for, not a path. It stays out.
 	const glob = tool === "find" ? input.pattern : tool === "grep" ? input.glob : undefined;
 	if (glob !== undefined && typeof glob !== "string") return CLASSIFY;
-	for (const path of glob ? [...paths, glob] : paths) {
+	for (const path of glob ? [...spellings(paths), glob] : spellings(paths)) {
 		const reason = sensitiveReason(path, protection);
 		if (reason) return { kind: "ask", reason };
 	}
-	const inside = isInRoots(paths[0] ?? "", scope.roots);
+	// Which of these files pi opens depends on its version, so all of them must be inside.
+	const existing = paths.filter(mayExist);
+	const inside = existing.length > 0 && existing.every((path) => isInRoots(path, scope.roots));
 	return scope.builtin && inside && !(glob && globEscapes(glob)) ? { kind: "allow" } : CLASSIFY;
 }
 

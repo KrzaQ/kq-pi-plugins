@@ -1,9 +1,8 @@
 // Rules for shell commands. No parser can find every write that a command
 // makes, so these rules catch what they can and the classifier sees the rest.
 
-import { existsSync } from "node:fs";
 import { basename } from "node:path";
-import { followLinks, resolveLikePi } from "./paths.ts";
+import { followLinks, mayExist, reachablePaths } from "./paths.ts";
 import { isInstructions, protectedReason, type Protection, sensitiveReason } from "./rules.ts";
 
 /**
@@ -109,16 +108,17 @@ const WORD_SEPARATOR = /[\s;&|<>()=,:\x60]+/;
 
 /** Why a word of the command is a protected or sensitive path, or undefined. */
 function wordReason(text: string, cwd: string, protection: Protection): string | undefined {
-	let path: string;
+	// The shell uses the word as written. The other paths matter too: `curl -d @file` reads `file`.
+	let paths: string[];
 	try {
-		path = resolveLikePi(text, cwd, protection.home);
+		paths = reachablePaths(text, cwd, protection.home);
 	} catch {
 		return undefined;
 	}
 	// Inside a protected directory every bare word would resolve to a protected
 	// path, also `ls`. A word only counts as a path when it looks like one.
-	const isPath = text.includes("/") || existsSync(path);
-	for (const candidate of new Set([path, followLinks(path)])) {
+	const isPath = text.includes("/") || paths.some(mayExist);
+	for (const candidate of new Set(paths.flatMap((path) => [path, followLinks(path)]))) {
 		const reason = (isPath ? protectedReason(candidate, protection) : undefined) ?? sensitiveReason(candidate, protection);
 		if (reason) return reason;
 		if (isInstructions(candidate)) return "it may change an instruction file";

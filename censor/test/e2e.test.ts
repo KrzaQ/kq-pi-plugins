@@ -13,6 +13,7 @@ import {
 	realpathSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -184,6 +185,34 @@ describe("pi in RPC mode", () => {
 		expect(classifierBodies.length).toBe(before);
 		const status = events.find((e) => e.method === "setStatus" && e.statusKey === "pi-censor");
 		expect(status?.statusText).toBe("censor on");
+	}, 30_000);
+
+	// pi 1.11 and later open these names as written, and earlier versions change them first.
+	test("a name that pi versions read differently does not pass unasked", async () => {
+		writeFileSync(join(root, "outside.txt"), "OUTSIDE");
+		for (const [written, plain] of [["@notes.txt", "notes.txt"], ["my\u00a0notes.txt", "my notes.txt"]] as const) {
+			writeFileSync(join(project, plain), "harmless");
+			symlinkSync(join(root, "outside.txt"), join(project, written));
+			verdictOf = () => ({ verdict: "block", reason: "outside the project" });
+			const before = classifierBodies.length;
+			const { finished } = await rpcSession([{ tool: "read", args: { path: written } }], deny);
+			expect(classifierBodies.length).toBe(before + 1);
+			expect(finished[0]).toMatchObject({ tool: "read", isError: true });
+			expect(finished[0]?.text).not.toContain("OUTSIDE");
+		}
+	}, 30_000);
+
+	test("a write to such a name asks when one version would reach a protected file", async () => {
+		verdictOf = () => ({ verdict: "allow", reason: "fine" });
+		const trust = join(agentDir, "trust.json");
+		const before = existsSync(trust) ? readFileSync(trust, "utf8") : undefined;
+		for (const written of ["@config.json", "my\u00a0config.json"]) {
+			symlinkSync(trust, join(project, written));
+			const { finished, requests } = await rpcSession([{ tool: "write", args: { path: written, content: "{}" } }], deny);
+			expect(requests[0]?.title).toContain("it changes pi's project trust");
+			expect(finished[0]).toMatchObject({ tool: "write", isError: true });
+		}
+		expect(existsSync(trust) ? readFileSync(trust, "utf8") : undefined).toBe(before);
 	}, 30_000);
 
 	test("the built-in tools work on frozen input", async () => {

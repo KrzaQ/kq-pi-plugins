@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ask, callDiff, callText, type Question, type QuestionUI, visible } from "../src/question.ts";
 import { sandbox } from "./helpers.ts";
@@ -77,6 +77,25 @@ describe("what the question shows", () => {
 		});
 		expect(edit).toContain("two");
 		expect(edit).toContain("2");
+	});
+
+	test("the diff and the name of the file that this pi opens", () => {
+		writeFileSync(join(box.cwd, "b.txt"), "plain\n");
+		writeFileSync(join(box.cwd, "@b.txt"), "written\n");
+		const call = { ...base, tool: "write", input: { path: "@b.txt", content: "new\n" } };
+		expect(callDiff(call, "1.10.0")).toContain("plain");
+		expect(callDiff(call, "1.12.0")).toContain("written");
+		expect(callText(call, "1.10.0")).toContain(`The file: ${join(box.cwd, "b.txt")}`);
+		expect(callText(call, "1.12.0")).not.toContain("The file:");
+	});
+
+	test("the target of a link, and Unicode spaces as text", () => {
+		symlinkSync("/etc/hostname", join(box.cwd, "innocent.txt"));
+		const read = (path: string) => callText({ ...base, tool: "read", input: { path } }, "1.12.0");
+		expect(read("innocent.txt")).toContain("The file: /etc/hostname");
+		expect(read("a.txt")).not.toContain("The file:");
+		writeFileSync(join(box.cwd, "a\u00a0b"), "x");
+		expect(read("a\u00a0b")).toContain("a\\u{a0}b");
 	});
 
 	test("a new file shows its content", () => {

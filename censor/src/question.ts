@@ -1,8 +1,8 @@
 // The question to the user.
 
 import { readFileSync } from "node:fs";
-import { generateDiffString } from "@earendil-works/pi-coding-agent";
-import { resolveLikePi } from "./paths.ts";
+import { generateDiffString, VERSION } from "@earendil-works/pi-coding-agent";
+import { followLinks, openedPath, visibleSpaces, writtenPath } from "./paths.ts";
 import { applyExactly, editsOf } from "./rules.ts";
 
 export interface Question {
@@ -33,6 +33,9 @@ export interface QuestionUI {
 
 const PREVIEW_LINES = 40;
 
+/** pi's tools whose `path` names a file or a directory. */
+const FILE_TOOLS = new Set(["read", "grep", "find", "ls", "write", "edit"]);
+
 const ALLOW_ONCE = "Allow once";
 const ALLOW_SESSION = "Allow this exact call for this session";
 const DENY = "Deny";
@@ -52,11 +55,11 @@ export function visible(text: string): string {
 }
 
 /** The diff of a `write` or `edit`, when pi-censor can compute it. */
-export function callDiff(question: Question): string | undefined {
+export function callDiff(question: Question, piVersion = VERSION): string | undefined {
 	const { tool, input } = question;
 	if ((tool !== "write" && tool !== "edit") || typeof input.path !== "string") return undefined;
 	try {
-		const path = resolveLikePi(input.path, question.cwd, question.home);
+		const path = openedPath(tool, input.path, question.cwd, question.home, piVersion);
 		let before = "";
 		try {
 			before = readFileSync(path, "utf8").replaceAll("\r\n", "\n");
@@ -71,11 +74,25 @@ export function callDiff(question: Question): string | undefined {
 	}
 }
 
+/** The file that pi opens, when the path in the call does not show it. */
+function openedFile({ tool, input, cwd, home }: Question, piVersion: string): string | undefined {
+	if (!FILE_TOOLS.has(tool) || typeof input.path !== "string") return undefined;
+	try {
+		const file = followLinks(openedPath(tool, input.path, cwd, home, piVersion));
+		const shown = visibleSpaces(file);
+		return shown === writtenPath(input.path, cwd, home) ? undefined : shown;
+	} catch {
+		return undefined;
+	}
+}
+
 /** The text of the call, without the question around it. */
-export function callText(question: Question): string {
+export function callText(question: Question, piVersion = VERSION): string {
 	const { tool, input } = question;
 	const lines = [question.parentTool ? `${tool} (called by ${question.parentTool})` : tool];
-	const diff = callDiff(question);
+	const file = openedFile(question, piVersion);
+	if (file !== undefined) lines.push(`The file: ${file}`);
+	const diff = callDiff(question, piVersion);
 	if (typeof input.command === "string") lines.push(input.command);
 	else if (diff !== undefined) lines.push(String(input.path), diff);
 	else lines.push(JSON.stringify(input, null, 2));
