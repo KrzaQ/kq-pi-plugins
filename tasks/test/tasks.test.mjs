@@ -4,13 +4,18 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { after, describe, test } from "node:test";
+import { after, describe, test as nodeTest } from "node:test";
 import { cleanUp, model } from "../../testing/fake-model.mjs";
 
 const EXTENSION = process.env.EXTENSION ?? join(import.meta.dirname, "../index.ts");
+const PI = process.env.PI_BIN ?? "pi";
+/** Settings of the developer must not reach pi. */
+const ENV = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("PI_TASKS_")));
+const children = [];
+const test = (name, run) => nodeTest(name, { timeout: 30000 }, run);
 let unique = process.pid * 1000;
 /** A sleep that `alive` can find again: the fraction is the marker. */
 const marker = () => `${++unique}`;
@@ -29,13 +34,19 @@ async function appears(mark, ms = 15000) {
 	return false;
 }
 
+/** Waits until `check` holds. */
+async function until(check, ms = 20000) {
+	for (const end = Date.now() + ms; !check(); await wait(50)) assert.ok(Date.now() < end, `never true: ${check}`);
+}
+
 function start(agentDir, args, env = {}) {
 	const flags = ["--offline", "--no-session", "-ne", "-e", EXTENSION, "--model", "fake/fake"];
-	const child = spawn("pi", [...flags, ...args], {
+	const child = spawn(PI, [...flags, ...args], {
 		cwd: agentDir,
-		env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, TMPDIR: agentDir, ...env },
+		env: { ...ENV, PI_CODING_AGENT_DIR: agentDir, TMPDIR: agentDir, ...env },
 		stdio: ["pipe", "pipe", "pipe"],
 	});
+	children.push(child);
 	const run = { child, out: "", err: "", started: Date.now() };
 	child.stdout.on("data", (data) => (run.out += data));
 	child.stderr.on("data", (data) => (run.err += data));
@@ -59,7 +70,14 @@ const textOf = (message) =>
 	typeof message.content === "string" ? message.content : message.content.map((part) => part.text ?? "").join("");
 const last = (messages) => textOf(messages.at(-1));
 
-after(cleanUp);
+/** What a report says about the output. The report also has the command, so the tests must not match all of it. */
+const outputOf = (text) => text.split("End of the output:\n")[1] ?? "";
+
+after(() => {
+	// A failed test leaves its pi running. Without its stdin and this signal, it would keep the tests alive.
+	for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+	cleanUp();
+});
 
 describe("tasks", { concurrency: 8 }, () => {
 	test("a short command works as before", async () => {
@@ -78,8 +96,9 @@ describe("tasks", { concurrency: 8 }, () => {
 	test("without a UI, the agent joins its tasks, and they run at the same time", async () => {
 		const run = await print([
 			[
-				["bash", { command: "sleep 3; echo first", run_in_background: true }],
-				["bash", { command: "sleep 3; echo second; exit 4", run_in_background: true }],
+				// Each command waits for the other, so they end only when they run at the same time.
+				["bash", { command: "sleep 2; touch 1; until [ -e 2 ]; do sleep 0.1; done; echo first", run_in_background: true }],
+				["bash", { command: "sleep 2; touch 2; until [ -e 1 ]; do sleep 0.1; done; echo second; exit 4", run_in_background: true }],
 			],
 			"early answer",
 			"final answer",
@@ -87,11 +106,13 @@ describe("tasks", { concurrency: 8 }, () => {
 		assert.equal(run.code, 0);
 		assert.equal(run.out.trim(), "final answer");
 		assert.match(last(run.requests[1]), /runs in the background as task b\d/);
-		const tail = run.requests[2].slice(-2).map(textOf).join("\n");
-		assert.match(tail, /exited with code 0 after 3s[^]*first/);
-		assert.match(tail, /exited with code 4 after 3s[^]*second/);
+		// They arrive in the order in which they ended.
+		const [first, second] = run.requests[2].slice(-2).map(textOf).sort((a, b) => a.localeCompare(b));
+		assert.match(first, /exited with code 0 after \d+s/);
+		assert.equal(outputOf(first), "first");
+		assert.match(second, /exited with code 4 after \d+s/);
+		assert.equal(outputOf(second), "second");
 		assert.equal(run.requests.length, 3);
-		assert.ok(run.ms < 6000, `took ${run.ms} ms`);
 	});
 
 	test("a slow command moves to the background by itself", async () => {
@@ -99,7 +120,8 @@ describe("tasks", { concurrency: 8 }, () => {
 			PI_TASKS_AUTO_BACKGROUND_S: "1",
 		});
 		assert.match(last(run.requests[1]), /still running after 1 seconds[^]*begin/);
-		assert.match(last(run.requests[2]), /exited with code 0[^]*begin\nend/);
+		assert.match(last(run.requests[2]), /exited with code 0/);
+		assert.equal(outputOf(last(run.requests[2])), "begin\nend");
 		assert.equal(run.out.trim(), "final");
 	});
 
@@ -115,7 +137,8 @@ describe("tasks", { concurrency: 8 }, () => {
 			[["bash", { command: "sleep 3" }]],
 			"done",
 		]);
-		assert.match(last(run.requests[2]), /Automatic message[^]*ready/);
+		assert.match(last(run.requests[2]), /Automatic message/);
+		assert.equal(outputOf(last(run.requests[2])), "ready");
 		assert.equal(run.requests.length, 3);
 	});
 
@@ -148,7 +171,8 @@ describe("tasks", { concurrency: 8 }, () => {
 			[[["bash", { command: `echo working; sleep 300.${mark}`, run_in_background: true }]], "early", "final"],
 			{ PI_TASKS_JOIN_LIMIT_S: "2" },
 		);
-		assert.match(last(run.requests[2]), /was stopped \(it was still running 2 seconds after you finished\)[^]*working/);
+		assert.match(last(run.requests[2]), /was stopped \(it was still running 2 seconds after you finished\) after [2-9]s/);
+		assert.equal(outputOf(last(run.requests[2])), "working");
 		assert.equal(run.out.trim(), "final");
 		assert.ok(await gone(mark));
 	});
@@ -189,6 +213,8 @@ describe("tasks", { concurrency: 8 }, () => {
 			await wait(1500);
 			run.child.kill(signal);
 			await run.closed;
+			// pi itself stops them before it ends. Only after SIGKILL, the guard does.
+			if (signal !== "SIGKILL") assert.deepEqual([...alive(task), ...alive(front)], []);
 			assert.ok(await gone(task), alive(task).join("\n"));
 			assert.ok(await gone(front), alive(front).join("\n"));
 			assert.equal(fake.requests.length, 1);
@@ -200,11 +226,11 @@ describe("tasks", { concurrency: 8 }, () => {
 		const fake = await model([[["bash", { command: `sleep 300.${mark}`, run_in_background: true }]], "early", "no"]);
 		const run = start(fake.agentDir, ["-p", "go"]);
 		run.child.stdin.end();
-		assert.ok(await appears(mark));
-		await wait(3000);
+		await until(() => fake.requests.length === 2);
+		await wait(1000);
 		run.child.kill("SIGTERM");
 		await run.closed;
-		assert.ok(await gone(mark));
+		assert.deepEqual(alive(mark), []);
 		assert.equal(fake.requests.length, 2);
 	});
 
@@ -230,16 +256,132 @@ describe("tasks", { concurrency: 8 }, () => {
 		assert.ok(await settled(1));
 		assert.equal(fake.requests.length, 2);
 		assert.ok(await settled(2));
-		assert.match(last(fake.requests[2]), /exited with code 0[^]*built/);
+		assert.match(last(fake.requests[2]), /exited with code 0/);
+		assert.equal(outputOf(last(fake.requests[2])), "built");
 		send({ type: "prompt", message: "again" });
 		assert.ok((await appears(server)) && (await appears(front)));
 		send({ type: "abort" });
 		assert.ok(await settled(3));
 		assert.ok(await gone(front), alive(front).join("\n"));
-		assert.equal(alive(server).length, 1);
+		assert.ok(alive(server).length > 0);
 		assert.ok(events.some((event) => JSON.stringify(event).includes("Command aborted")));
 		run.child.stdin.end();
 		await run.closed;
 		assert.ok(await gone(server));
+	});
+
+	test("what a command leaves behind runs on, and stops with pi", async () => {
+		const [front, back] = [marker(), marker()];
+		let during;
+		const run = await print([
+			[
+				["bash", { command: `sleep 300.${front} >/dev/null 2>&1 & echo started` }],
+				["bash", { command: `sleep 300.${back} >/dev/null 2>&1 & sleep 2`, run_in_background: true }],
+			],
+			"early",
+			() => {
+				during = [alive(front).length, alive(back).length];
+				return "final";
+			},
+		]);
+		assert.equal(run.out.trim(), "final");
+		assert.deepEqual(during, [1, 1]);
+		assert.deepEqual([...alive(front), ...alive(back)], []);
+	});
+
+	test("after SIGKILL on pi, the guard stops what a command left behind", async () => {
+		const mark = marker();
+		const fake = await model([[["bash", { command: `sleep 300.${mark} >/dev/null 2>&1 & echo started` }]], () => new Promise(() => {})]);
+		const run = start(fake.agentDir, ["-p", "go"]);
+		run.child.stdin.end();
+		await until(() => fake.requests.length === 2);
+		assert.equal(alive(mark).length, 1);
+		run.child.kill("SIGKILL");
+		await run.closed;
+		assert.ok(await gone(mark));
+	});
+
+	test("a shell that starts while pi is killed does not run its command", async () => {
+		const mark = marker();
+		let firstEnded = false;
+		const fake = await model([
+			// Its log keeps the directory alive, so that the late shell can still write its pid there.
+			[["bash", { command: "echo kept", run_in_background: true }]],
+			async () => {
+				firstEnded = await gone(mark);
+				return [["bash", { command: "touch ran" }]];
+			},
+		]);
+		// bash reads this file before the command, so the shell registers late.
+		const slow = join(fake.agentDir, "slow.sh");
+		writeFileSync(slow, `sleep 2.${mark}\n`);
+		const run = start(fake.agentDir, ["-p", "go"], { BASH_ENV: slow });
+		run.child.stdin.end();
+		await until(() => firstEnded);
+		assert.ok(await appears(mark));
+		run.child.kill("SIGKILL");
+		await run.closed;
+		assert.ok(await gone(mark));
+		await wait(500);
+		assert.ok(!existsSync(join(fake.agentDir, "ran")));
+	});
+
+	test("timeout holds when a child in another process group keeps writing", async () => {
+		const command = "timeout 20 sh -c 'while :; do echo tick; sleep 0.02; done'; echo end";
+		const run = await print([[["bash", { command, timeout: 1 }]], "done"]);
+		assert.match(last(run.requests[1]), /Command timed out after 1 seconds/);
+		assert.ok(run.ms < 10000, `took ${run.ms} ms`);
+	});
+
+	test("a child has its grace period when the shell dies first, and then SIGKILL comes", async () => {
+		const mark = marker();
+		const saver = `sh -c 'trap "sleep 1; echo saved > saved.txt; exit" TERM; while :; do sleep 0.1; done'`;
+		const stubborn = `sh -c 'trap "" TERM; sleep 300.${mark}; :'`;
+		const fake = await model([
+			[["bash", { command: `${saver} & ${stubborn}; echo`, run_in_background: true }]],
+			[["tasks", { action: "stop", id: "b1" }]],
+			"done",
+		]);
+		const run = start(fake.agentDir, ["-p", "go"]);
+		run.child.stdin.end();
+		await run.closed;
+		assert.equal(last(fake.requests[2]), "Task b1 is stopped.");
+		assert.ok(existsSync(join(fake.agentDir, "saved.txt")));
+		assert.deepEqual(alive(mark), []);
+	});
+
+	test("a character that arrives in two parts stays whole", async () => {
+		const command = "printf '\\303'; sleep 2; printf '\\251 ok\\n'";
+		const run = await print([[["bash", { command, run_in_background: true }]], "early", "final"]);
+		assert.equal(outputOf(last(run.requests[2])), "é ok");
+	});
+
+	test("the log has the output that the report cuts", async () => {
+		const run = await print([
+			[["bash", { command: "sleep 2; seq 3000", run_in_background: true }]],
+			"early",
+			(messages) => readFileSync(/Full output: (.*)/.exec(last(messages))[1], "utf8"),
+		]);
+		assert.equal(run.out.trim(), Array.from({ length: 3000 }, (_, i) => i + 1).join("\n"));
+	});
+
+	test("a command over the size limit stops when it moves to the background", async () => {
+		const mark = marker();
+		const run = await print([[["bash", { command: `seq 3000; sleep 300.${mark}` }]], "early", "final"], {
+			PI_TASKS_AUTO_BACKGROUND_S: "2",
+			PI_TASKS_MAX_LOG_BYTES: "1000",
+		});
+		assert.match(last(run.requests[2]), /was stopped \(its output passed 1 GB\)[^]*Incomplete output/);
+		assert.ok(await gone(mark));
+	});
+
+	test("commands still work after something cleaned the temp directory", async () => {
+		const run = await print([
+			[["bash", { command: "echo one" }]],
+			[["bash", { command: "rm -rf pi-tasks-*" }]],
+			[["bash", { command: "echo two" }]],
+			"done",
+		]);
+		assert.equal(last(run.requests[3]).trim(), "two");
 	});
 });

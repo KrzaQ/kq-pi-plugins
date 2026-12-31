@@ -9,7 +9,9 @@
  *   agent. There the agent joins its tasks: pi waits up to JOIN_LIMIT_S, stops
  *   what is left, and gives the results to the agent for one more turn. A task
  *   with `stop_on_finish` is stopped instead of joined.
- * - No task outlives pi. A guard process stops them when pi is killed.
+ * - No task outlives pi. A guard process stops them when pi is killed. A
+ *   process that a command leaves behind with `&` runs on until pi ends. Only a
+ *   daemon, which starts its own session and drops its parent, can stay.
  * - The viewer plugin, when it is there, shows the output of a task live.
  *
  * pi's own bash tool still runs every command, so its output format, its
@@ -20,9 +22,10 @@
  * does not give them to an extension.
  */
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, readFileSync, rmdirSync, rmSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, rmdirSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	type BashOperations,
@@ -38,28 +41,49 @@ const JOIN_LIMIT_S = Number(process.env.PI_TASKS_JOIN_LIMIT_S) || 600;
 /** A background command that ends this soon, for example on a typo, returns its result directly. */
 const QUICK_S = 1;
 const STOP_GRACE_S = 3;
-const MAX_LOG_BYTES = 1024 ** 3;
+const MAX_LOG_BYTES = Number(process.env.PI_TASKS_MAX_LOG_BYTES) || 1024 ** 3;
 const TAIL_CHARS = 4000;
 const STATUS_KEY = "tasks";
 
 /**
- * `stop GRACE PID...` stops the shells and everything below them. It looks at
- * the session id too, because `timeout` moves its command to another process
- * group, and a child of a dead shell has another parent. macOS prints no
- * usable session id, so there only the parent links count.
+ * Every command has a file with the pid of its shell. The file is `ID.pid`
+ * while the shell runs, and `ID.left` when the shell ended normally but left
+ * processes behind.
+ *
+ * `stop GRACE FILE...` stops the shells and everything below them. It looks at
+ * the process group and the session too, because `timeout` moves its command to
+ * another group, and a child of a dead shell has another parent. macOS prints
+ * no usable session id, so there only the parent and the group count.
+ *
+ * The system does not reuse a pid while a group or a session has that id. So
+ * when the pid of an `ID.left` file is alive, everything of that command is
+ * gone, and the pid belongs to a stranger.
  */
-const STOP_FUNCTION = `
+const SHELL_FUNCTIONS = `
+root() {
+	pid=
+	{ read -r pid < "$1"; } 2>/dev/null
+	case "$pid" in "" | *[!0-9]*) return ;; esac
+	case "$1" in *.left) kill -0 "$pid" 2>/dev/null && return ;; esac
+	echo "$pid"
+}
 tree() {
-	{ ps -axo pid=,ppid=,sess= 2>/dev/null; } | awk -v r="$1" '
-		{ parent[$1] = $2; if ($1 == r || $3 == r) found[$1] = 1 }
+	{ ps -axo pid=,ppid=,pgid=,sess= 2>/dev/null; } | awk -v r="$1" '
+		{ parent[$1] = $2; group[$1] = $3; session[$1] = $4; if ($1 == r || $3 == r || $4 == r) found[$1] = 1 }
 		END {
-			do { more = 0; for (p in parent) if (!(p in found) && (parent[p] in found)) { found[p] = 1; more = 1 } } while (more)
+			do {
+				more = 0
+				for (p in parent) if (!(p in found) && ((parent[p] in found) || (group[p] in found) || (session[p] in found))) {
+					found[p] = 1; more = 1
+				}
+			} while (more)
 			for (p in found) print p
 		}'
 }
 stop() {
 	tenths=$(($1 * 10)); shift
-	pids=; for root in "$@"; do pids="$pids $(tree "$root")"; done
+	roots=; for file in "$@"; do roots="$roots $(root "$file")"; done
+	pids=; for root in $roots; do pids="$pids $(tree "$root")"; done
 	if [ "$tenths" -gt 0 ]; then
 		for pid in $pids; do kill -TERM "$pid" 2>/dev/null; done
 		while [ "$tenths" -gt 0 ]; do
@@ -68,24 +92,36 @@ stop() {
 			sleep 0.1; tenths=$((tenths - 1))
 		done
 	fi
-	for root in "$@"; do pids="$pids $(tree "$root")"; kill -KILL -- "-$root" 2>/dev/null; done
+	for root in $roots; do pids="$pids $(tree "$root")"; kill -KILL -- "-$root" 2>/dev/null; done
 	for pid in $pids; do kill -KILL "$pid" 2>/dev/null; done
 	return 0
 }
+ended() {
+	pid=$(root "$1")
+	if [ -n "$pid" ] && [ -n "$(tree "$pid")" ]; then mv "$1" "\${1%.pid}.left"; else rm -f "$1"; fi
+}
 `;
 
-/** Its stdin closes when pi ends, however pi ends. Then it stops what still has a pid file. */
-const GUARD_SCRIPT = `${STOP_FUNCTION}
+/**
+ * Its stdin closes when pi ends, however pi ends. Then it stops what still has
+ * a file. When pi was killed, a new shell may not have written its file yet.
+ * Such a shell finds the mark `ended`, or no directory, and exits.
+ */
+const GUARD_SCRIPT = `${SHELL_FUNCTIONS}
 trap '' HUP INT TERM
-while read -r _; do :; done
+clean=
+while read -r line; do clean=$line; done
+cd "$PI_TASKS_DIR" 2>/dev/null || exit 0
+[ -n "$clean" ] || : > ended
 set --
-for file in "$PI_TASKS_DIR"/*.pid; do
-	[ -s "$file" ] && set -- "$@" "$(cat "$file")"
-	rm -f "$file"
-done
+for file in *.pid *.left; do [ -s "$file" ] && set -- "$@" "$file"; done
 [ $# -gt 0 ] && stop ${STOP_GRACE_S} "$@"
-rmdir "$PI_TASKS_DIR" 2>/dev/null
+rm -f *.pid *.left
+set -- *.log
+[ -e "$1" ] || { mv "$PI_TASKS_DIR" "$PI_TASKS_DIR.end" && rm -rf "$PI_TASKS_DIR.end"; } 2>/dev/null
 `;
+
+const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
 
 interface Task {
 	id: string;
@@ -94,7 +130,10 @@ interface Task {
 	logPath: string;
 	log?: number;
 	logBytes: number;
+	/** A write to the log failed. */
+	logBroken: boolean;
 	tail: string;
+	decoder: StringDecoder;
 	startedAt: number;
 	endedAt?: number;
 	background: boolean;
@@ -105,6 +144,10 @@ interface Task {
 	stopReason?: string;
 	/** Nobody needs a message about the end. */
 	quiet: boolean;
+	/** Set while its processes are being stopped. */
+	stopping?: Promise<void>;
+	/** It did not stop. The agent does not wait for it again. */
+	abandoned: boolean;
 	controller: AbortController;
 	/** Resolves when the command ended and its processes are cleaned up. It never rejects. */
 	done: Promise<void>;
@@ -137,11 +180,20 @@ export default function (pi: ExtensionAPI) {
 	let context: ExtensionContext | undefined;
 	/** Set while the agent joins its tasks. Results collect here instead of going out as messages. */
 	let joined: Task[] | undefined;
+	/** The files of commands that ended but left processes behind. */
+	const leftovers = new Set<string>();
+	let closing = false;
 
 	const running = () => [...tasks.values()].filter((task) => task.background && task.endedAt === undefined);
 
 	/** Starts the guard on the first command, and again if it died. */
 	function taskDir(): string {
+		if (dir && !existsSync(dir)) {
+			// Something cleaned the temp directory. The old guard has nothing left to watch.
+			guard?.stdin?.end();
+			guard = undefined;
+			dir = undefined;
+		}
 		dir ??= mkdtempSync(join(tmpdir(), "pi-tasks-"));
 		if (!guard || guard.exitCode !== null || guard.signalCode !== null) {
 			guard = spawn("/bin/sh", ["-c", GUARD_SCRIPT], {
@@ -157,53 +209,69 @@ export default function (pi: ExtensionAPI) {
 		return dir;
 	}
 
-	function stopProcesses(task: Task, graceSeconds: number): Promise<void> {
-		let pid: string;
-		try {
-			pid = readFileSync(task.pidFile, "utf8").trim();
-		} catch {
-			return Promise.resolve();
-		}
-		if (!/^\d+$/.test(pid)) return Promise.resolve();
+	/** Runs one of SHELL_FUNCTIONS. It never rejects. */
+	function shell(call: string, args: string[], timeoutSeconds: number): Promise<void> {
 		return new Promise((resolve) => {
-			execFile(
-				"/bin/sh",
-				["-c", `${STOP_FUNCTION}\nstop "$@"`, "stop", String(graceSeconds), pid],
-				{ timeout: (graceSeconds + 5) * 1000 },
-				() => resolve(),
-			);
+			try {
+				const script = `${SHELL_FUNCTIONS}\n${call} "$@"`;
+				execFile("/bin/sh", ["-c", script, "tasks", ...args], { timeout: timeoutSeconds * 1000 }, () => resolve());
+			} catch {
+				resolve();
+			}
 		});
 	}
 
-	async function stop(task: Task, reason: string, graceSeconds = STOP_GRACE_S): Promise<void> {
-		if (task.endedAt !== undefined) return;
+	const stopProcesses = (files: string[], graceSeconds: number) =>
+		shell("stop", [String(graceSeconds), ...files], graceSeconds + 5);
+
+	/** Returns whether the command ended. A process that cannot be killed keeps it open. */
+	async function stop(task: Task, reason: string, graceSeconds = STOP_GRACE_S): Promise<boolean> {
+		if (task.endedAt !== undefined) return true;
 		task.stopReason ??= reason;
-		await stopProcesses(task, graceSeconds);
+		task.stopping ??= stopProcesses([task.pidFile], graceSeconds);
+		await task.stopping;
 		task.controller.abort();
 		await Promise.race([task.done, sleep(5)]);
+		return task.endedAt !== undefined;
 	}
 
 	function record(task: Task, data: Buffer): void {
-		task.tail = (task.tail + data.toString("utf8")).slice(-TAIL_CHARS);
+		if (task.endedAt !== undefined) return;
+		task.tail = (task.tail + task.decoder.write(data)).slice(-TAIL_CHARS);
 		if (task.logBytes > MAX_LOG_BYTES) return;
 		try {
 			task.log ??= openSync(task.logPath, "a", 0o600);
 			writeSync(task.log, data);
 		} catch {
 			// The command matters more than its log.
+			task.logBroken = true;
 		}
 		task.logBytes += data.length;
-		if (task.logBytes > MAX_LOG_BYTES && task.background) void stop(task, "its output passed 1 GB");
+		checkSize(task);
 	}
 
-	/** pi's local shell, plus a pid file for the guard, a log, and a cleanup of killed commands. */
+	/** A command in the foreground has no limit, as in pi. */
+	function checkSize(task: Task): void {
+		if (task.background && task.logBytes > MAX_LOG_BYTES) void stop(task, "its output passed 1 GB");
+	}
+
+	/** pi's local shell, plus a pid file for the guard, a log, and a cleanup of what the command started. */
 	function operations(task: Task): BashOperations {
 		return {
 			exec: async (command, cwd, options) => {
-				const pidFile = `'${task.pidFile.replaceAll("'", "'\\''")}'`;
-				let killed = true;
+				const files = quote(dirname(task.pidFile));
+				// After pi was killed, the guard may be done already. Then the command must not start.
+				const register = `echo $$ >| ${quote(task.pidFile)}; [ -d ${files} ] && [ ! -e ${files}/ended ] || exit 1`;
+				// pi's timeout kills only the process group of the shell, and then waits until nobody writes to
+				// the pipes. This stops the rest. It comes later, so that pi reports a timeout.
+				const limit = options.timeout === undefined ? undefined : options.timeout * 1000 + 500;
+				const timer =
+					limit !== undefined && limit > 0 && limit < 2 ** 31
+						? setTimeout(() => void stopProcesses([task.pidFile], 0), limit)
+						: undefined;
+				let normal = false;
 				try {
-					const result = await local.exec(`echo $$ >| ${pidFile}; ${command}`, cwd, {
+					const result = await local.exec(`${register}\n${command}`, cwd, {
 						...options,
 						onData: (data) => {
 							record(task, data);
@@ -212,12 +280,19 @@ export default function (pi: ExtensionAPI) {
 					});
 					// The processes of a stopped task die before the abort signal fires.
 					if (task.stopReason) throw new Error("aborted");
-					killed = result.exitCode === null || result.exitCode > 128;
+					normal = true;
 					return result;
 				} finally {
-					// pi kills only the process group of the shell.
-					if (killed) await stopProcesses(task, 0);
-					rmSync(task.pidFile, { force: true });
+					clearTimeout(timer);
+					if (normal) await shell("ended", [task.pidFile], 5);
+					else {
+						// The shell can end before its children, and they have the rest of the grace period.
+						await task.stopping;
+						await stopProcesses([task.pidFile], 0);
+						rmSync(task.pidFile, { force: true });
+					}
+					const left = task.pidFile.replace(/pid$/, "left");
+					if (existsSync(left)) leftovers.add(left);
 				}
 			},
 		};
@@ -225,11 +300,14 @@ export default function (pi: ExtensionAPI) {
 
 	function report(task: Task): string {
 		const output = task.tail.trim();
+		const complete = !task.logBroken && task.logBytes <= MAX_LOG_BYTES;
 		return [
 			"[Automatic message about a background task. The user did not write it.]",
-			`Task ${task.id} ${task.outcome} after ${duration(task)}.`,
+			task.endedAt === undefined
+				? `Task ${task.id} could not be stopped. Its processes may still run after ${duration(task)}.`
+				: `Task ${task.id} ${task.outcome} after ${duration(task)}.`,
 			`Command: ${task.command}`,
-			...(task.logBytes > 0 ? [`Full output: ${task.logPath}`] : []),
+			...(task.logBytes > 0 ? [`${complete ? "Full" : "Incomplete"} output: ${task.logPath}`] : []),
 			output ? `End of the output:\n${output}` : "It printed no output.",
 		].join("\n");
 	}
@@ -265,12 +343,19 @@ export default function (pi: ExtensionAPI) {
 	function finish(task: Task, outcome: string): void {
 		task.endedAt = Date.now();
 		task.outcome = task.stopReason ? `was stopped (${task.stopReason})` : outcome;
-		if (task.log !== undefined) closeSync(task.log);
+		task.tail += task.decoder.end();
+		try {
+			if (task.log !== undefined) closeSync(task.log);
+		} catch {
+			task.logBroken = true;
+		}
+		task.log = undefined;
 		if (!task.background) {
 			tasks.delete(task.id);
 			rmSync(task.logPath, { force: true });
 			return;
 		}
+		if (closing) return;
 		showStatus();
 		if (task.quiet) return;
 		if (joined) joined.push(task);
@@ -310,6 +395,7 @@ export default function (pi: ExtensionAPI) {
 		// A command in the background has no exit code yet.
 		outputSchema: undefined,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			if (closing) throw new Error("pi is ending, so it starts no new commands.");
 			const id = `b${nextId++}`;
 			const files = taskDir();
 			const task: Task = {
@@ -318,11 +404,14 @@ export default function (pi: ExtensionAPI) {
 				pidFile: join(files, `${id}.pid`),
 				logPath: join(files, `${id}.log`),
 				logBytes: 0,
+				logBroken: false,
 				tail: "",
+				decoder: new StringDecoder("utf8"),
 				startedAt: Date.now(),
 				background: false,
 				stopOnFinish: params.stop_on_finish === true,
 				quiet: false,
+				abandoned: false,
 				controller: new AbortController(),
 				done: Promise.resolve(),
 			};
@@ -363,10 +452,15 @@ export default function (pi: ExtensionAPI) {
 			]);
 			clearTimeout(timer);
 			// While an abort is under way, the command is not a task. Its end is the result.
-			if (ended || signal?.aborted) return result;
-
+			if (!ended && signal?.aborted) return result;
 			signal?.removeEventListener("abort", onAbort);
+			if (ended) return result;
+
 			task.background = true;
+			// The agent may read the log before the first output.
+			record(task, Buffer.alloc(0));
+			// It may have passed the limit in the foreground, where there is none.
+			checkSize(task);
 			offerToViewer(task, ctx.cwd);
 			showStatus();
 			const output = task.tail.trim();
@@ -406,7 +500,10 @@ export default function (pi: ExtensionAPI) {
 			if (!task?.background) throw new Error(`There is no background task ${params.id ?? "without an id"}.`);
 			if (task.endedAt !== undefined) return reply(`Task ${task.id} had already ended: it ${task.outcome}.`);
 			task.quiet = true;
-			await stop(task, "you stopped it");
+			if (!(await stop(task, "you stopped it"))) {
+				task.quiet = false;
+				throw new Error(`Task ${task.id} could not be stopped yet. You get a message if it ends.`);
+			}
 			return reply(`Task ${task.id} is stopped.`);
 		},
 	});
@@ -432,25 +529,43 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_before_settle", async (event, ctx) => {
 		// With a UI, the session lives on and the message starts a turn later.
 		if (ctx.hasUI || event.continue || ctx.hasPendingMessages()) return;
-		const waitFor = running().filter((task) => !task.stopOnFinish);
+		const waitFor = running().filter((task) => !task.stopOnFinish && !task.abandoned);
 		// After an error, another turn would hide that error.
 		if (waitFor.length === 0 || event.outcome !== "completed") return;
 
-		joined = [];
-		await Promise.race([Promise.all(waitFor.map((task) => task.done)), sleep(JOIN_LIMIT_S)]);
-		const late = waitFor.filter((task) => task.endedAt === undefined);
-		await Promise.all(late.map((task) => stop(task, `it was still running ${JOIN_LIMIT_S} seconds after you finished`)));
-		const entries = joined.map((task) => ({ type: "custom_message" as const, ...message(task) }));
-		joined = undefined;
+		const results: Task[] = [];
+		joined = results;
+		try {
+			await Promise.race([Promise.all(waitFor.map((task) => task.done)), sleep(JOIN_LIMIT_S)]);
+			const late = closing ? [] : waitFor.filter((task) => task.endedAt === undefined);
+			const reason = `it was still running ${JOIN_LIMIT_S} seconds after you finished`;
+			await Promise.all(
+				late.map(async (task) => {
+					if (await stop(task, reason)) return;
+					task.abandoned = true;
+					results.push(task);
+				}),
+			);
+		} finally {
+			joined = undefined;
+		}
+		// pi ends, so the agent gets no other turn.
+		if (closing) return;
+		const entries = results.map((task) => ({ type: "custom_message" as const, ...message(task) }));
 		return { entries: [...event.entries, ...entries], continue: true };
 	});
 
 	pi.on("session_shutdown", async () => {
+		closing = true;
 		const open = [...tasks.values()].filter((task) => task.endedAt === undefined);
-		for (const task of open) task.quiet = true;
-		await Promise.all(open.map((task) => stop(task, "pi ended")));
+		await Promise.all([
+			...open.map((task) => stop(task, "pi ended")),
+			leftovers.size > 0 ? stopProcesses([...leftovers], STOP_GRACE_S) : undefined,
+		]);
+		for (const file of leftovers) rmSync(file, { force: true });
+		leftovers.clear();
 		tasks.clear();
-		guard?.stdin?.end();
+		guard?.stdin?.end("clean\n");
 		guard = undefined;
 		try {
 			// Logs stay, because the session or a report can name them.
