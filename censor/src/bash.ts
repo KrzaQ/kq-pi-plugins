@@ -3,6 +3,7 @@
 
 import { basename } from "node:path";
 import { followLinks, mayExist, reachablePaths } from "./paths.ts";
+import { withoutDataReaders } from "./python.ts";
 import { isInstructions, protectedReason, type Protection, sensitiveReason } from "./rules.ts";
 
 /**
@@ -141,7 +142,7 @@ export function bashHardRule(command: string, cwd: string, protection: Protectio
 	for (const [pattern, reason] of ALWAYS_ASK) {
 		if (pattern.test(text)) return reason;
 	}
-	if (pipesIntoInterpreter(text)) return "it pipes into a shell";
+	if (pipesIntoInterpreter(unquote(withoutDataReaders(command.trim()), protection.home))) return "it pipes into a shell";
 	if (RUNS_SUBSTITUTION.test(text)) return "it runs the output of a command";
 	return undefined;
 }
