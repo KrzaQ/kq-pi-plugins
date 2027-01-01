@@ -9,6 +9,7 @@ import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil
 import { type CallContext, Censor } from "./src/censor.ts";
 import { type ClassifierRequest, classify, USAGE_ENTRY } from "./src/classifier.ts";
 import { configDir, loadConfig, logDir } from "./src/config.ts";
+import { type InstructionFile, sortInstructions } from "./src/instructions.ts";
 import { fileLog, type Log } from "./src/log.ts";
 import { followLinks } from "./src/paths.ts";
 import { ask } from "./src/question.ts";
@@ -38,6 +39,7 @@ export default function (pi: ExtensionAPI) {
 	const protection = {
 		home,
 		agentDir: followLinks(getAgentDir()),
+		rulesDir: followLinks(join(getAgentDir(), "rules")),
 		ownDir: followLinks(dirname(fileURLToPath(import.meta.url))),
 		configDir: followLinks(configDir(process.env, home)),
 		logDir: followLinks(logDir(process.env, home)),
@@ -74,6 +76,11 @@ export default function (pi: ExtensionAPI) {
 	let task: string | undefined;
 	let parentEphemeral: boolean | undefined;
 	let server: Server | undefined;
+	// What pi builds the system prompt from. Extensions that load later still add files to it, so
+	// pi-censor reads it only when it needs the files.
+	let prompt: { contextFiles?: InstructionFile[] } | undefined;
+	const instructionsOf = (ctx: ExtensionContext) =>
+		sortInstructions(prompt?.contextFiles, getAgentDir(), ctx.isProjectTrusted());
 
 	const classifyHere = (ctx: ExtensionContext, tool: string, classifierRequest: ClassifierRequest, signal?: AbortSignal) => {
 		if (configError) throw new Error(configError);
@@ -89,7 +96,12 @@ export default function (pi: ExtensionAPI) {
 		hello: async () => ({ ephemeral: current?.sessionManager.getSessionFile() === undefined }),
 		classify: async (relayed, childTask, signal) => {
 			if (!current) throw new Error("the session is not ready");
-			const full = { ...relayed, userMessages: censor.userMessageView(), subagentTask: childTask };
+			const full = {
+				...relayed,
+				userMessages: censor.userMessageView(),
+				instructions: instructionsOf(current),
+				subagentTask: childTask,
+			};
 			return classifyHere(current, relayed.tool, full, signal);
 		},
 		ask: async (question, childTask, signal) => {
@@ -141,6 +153,10 @@ export default function (pi: ExtensionAPI) {
 		return { action: "continue" };
 	});
 
+	pi.on("before_agent_start", (event) => {
+		prompt = event.systemPromptOptions;
+	});
+
 	pi.on("tool_call", async (event, ctx) => {
 		current = ctx;
 		const tool = pi.getAllTools().find((candidate) => candidate.name === event.toolName);
@@ -155,7 +171,10 @@ export default function (pi: ExtensionAPI) {
 		const relayed: Pick<CallContext, "classify" | "ask"> | undefined =
 			parent && !ctx.hasUI
 				? {
-						classify: async ({ userMessages: _mine, subagentTask: _task, ...classifierRequest }, signal) =>
+						classify: async (
+							{ userMessages: _mine, instructions: _files, subagentTask: _task, ...classifierRequest },
+							signal,
+						) =>
 							asVerdict(
 								await request(
 									parent,
@@ -187,6 +206,7 @@ export default function (pi: ExtensionAPI) {
 				ephemeral: parentEphemeral ?? ctx.sessionManager.getSessionFile() === undefined,
 				builtin: tool?.sourceInfo.source === "builtin",
 				hints: tool?.annotations,
+				instructions: instructionsOf(ctx),
 				// A tool that claims both read-only and destructive gets no trust.
 				readOnly:
 					config.trustReadOnlyHint &&

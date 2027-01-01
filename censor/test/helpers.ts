@@ -18,6 +18,7 @@ export function sandbox(): Sandbox {
 	const protection: Protection = {
 		home,
 		agentDir: join(home, ".pi", "agent"),
+		rulesDir: join(home, ".claude", "rules"),
 		ownDir: join(home, "tools", "pi-censor"),
 		configDir: join(home, ".config", "pi-censor"),
 		logDir: join(home, ".local", "state", "pi-censor"),

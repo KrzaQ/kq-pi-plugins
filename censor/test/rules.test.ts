@@ -209,6 +209,8 @@ describe("hard rules on writes", () => {
 	test("pi-censor's protection", () => {
 		expect(write(join(agentDir, "extensions/x.ts"))).toEqual(asks);
 		expect(write(join(agentDir, "trust.json"))).toEqual(asks);
+		expect(write(join(agentDir, "rules/environment.md"))).toEqual(asks);
+		expect(write("~/.claude/rules/new.md")).toEqual(asks);
 		expect(write(join(ownDir, "index.ts"))).toEqual(asks);
 		expect(write(join(configDir, "config.json"))).toEqual(asks);
 		expect(write(join(logDir, "decisions.jsonl"))).toEqual(asks);

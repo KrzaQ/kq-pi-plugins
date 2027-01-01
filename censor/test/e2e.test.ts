@@ -187,6 +187,29 @@ describe("pi in RPC mode", () => {
 		expect(status?.statusText).toBe("censor on");
 	}, 30_000);
 
+	test("the classifier gets the instruction files, also those of a plugin that loads later", async () => {
+		const files = {
+			global: join(agentDir, "AGENTS.md"),
+			rule: join(agentDir, "rules/machine.md"),
+			project: join(project, "AGENTS.md"),
+		};
+		mkdirSync(dirname(files.rule), { recursive: true });
+		for (const [name, path] of Object.entries(files)) writeFileSync(path, `the ${name} file`);
+		try {
+			verdictOf = () => ({ verdict: "allow", reason: "fine" });
+			const load = ["-e", REPO, "-e", join(dirname(REPO), "rules/index.ts")];
+			await rpcSession([{ tool: "bash", args: { command: "touch instructed.txt" } }], deny, [], load);
+			const body = JSON.parse(classifierBodies.at(-1) ?? "{}");
+			expect(body.user_instructions).toEqual([
+				{ path: files.global, content: "the global file" },
+				{ path: files.rule, content: "the rule file" },
+			]);
+			expect(body.project_files).toEqual([{ path: files.project, content: "the project file" }]);
+		} finally {
+			for (const path of Object.values(files)) rmSync(path);
+		}
+	}, 30_000);
+
 	// pi 1.11 and later open these names as written, and earlier versions change them first.
 	test("a name that pi versions read differently does not pass unasked", async () => {
 		writeFileSync(join(root, "outside.txt"), "OUTSIDE");
@@ -477,6 +500,8 @@ describe("subagents", () => {
 			// The task names CLAUDE.md too, so the reason picks the answer.
 			return { value: String(request.title).includes("instruction file") ? "Deny" : "Allow once" };
 		};
+		const instructions = join(agentDir, "AGENTS.md");
+		writeFileSync(instructions, "the global file");
 		const { requests, finished } = await rpcSession(
 			[
 				{ tool: "subagent", args: { agent: "helper", task } },
@@ -500,6 +525,8 @@ describe("subagents", () => {
 		const bodies = classifierBodies.slice(before).map((b) => JSON.parse(b));
 		const childCall = bodies.find((b) => b.action.input.command === "touch child-ran.txt");
 		expect(childCall?.subagent_task).toBe(task);
+		expect(childCall?.user_instructions).toEqual([{ path: instructions, content: "the global file" }]);
+		rmSync(instructions);
 		expect(childCall?.user_messages.first).toEqual(["do the work"]);
 		expect(JSON.stringify(childCall?.user_messages)).not.toContain(task);
 		expect(questions[1]?.title).toContain("the classifier is unsure");

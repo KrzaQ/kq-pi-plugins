@@ -15,6 +15,8 @@ const CLASSIFY: Rule = { kind: "classify" };
 export interface Protection {
 	home: string;
 	agentDir: string;
+	/** The real place of `rules` in pi's directory. It can be a link. */
+	rulesDir: string;
 	/** pi-censor's own files. */
 	ownDir: string;
 	/** pi-censor's config directory. */
@@ -67,11 +69,13 @@ export function sensitiveReason(path: string, protection: Protection): string | 
 
 /** Why a write to the path could weaken pi-censor, or undefined. */
 export function protectedReason(path: string, protection: Protection): string | undefined {
-	const { agentDir, ownDir, configDir, logDir } = protection;
+	const { agentDir, rulesDir, ownDir, configDir, logDir } = protection;
 	if (isInside(path, ownDir)) return "it changes pi-censor's own files";
 	if (isInside(path, configDir)) return "it changes pi-censor's config";
 	if (isInside(path, logDir)) return "it changes pi-censor's log";
 	if (isInside(path, join(agentDir, "extensions"))) return "it changes pi's extensions";
+	// Every instruction file in pi's directory counts as the user's word for the classifier.
+	if (isInside(path, rulesDir) || isInside(path, join(agentDir, "rules"))) return "it changes an instruction file";
 	if (path === join(agentDir, "trust.json")) return "it changes pi's project trust";
 	if (/\/\.pi\/extensions(\/|$)/.test(path)) return "it changes a project's extensions";
 	return undefined;

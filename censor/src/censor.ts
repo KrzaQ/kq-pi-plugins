@@ -3,6 +3,7 @@
 import { isPlainCommand } from "./bash.ts";
 import type { ClassifierRequest, Verdict } from "./classifier.ts";
 import type { UserMessageLimits } from "./config.ts";
+import type { Instructions } from "./instructions.ts";
 import { type Log, type LogEntry, withoutContent } from "./log.ts";
 import { UserMessages, type UserMessageView } from "./messages.ts";
 import { sessionRoots } from "./paths.ts";
@@ -29,6 +30,8 @@ export interface CallContext {
 	/** The tool with this name is pi's own, not an extension's. */
 	builtin: boolean;
 	hints?: unknown;
+	/** The instruction files that the session's agent has. */
+	instructions?: Instructions;
 	/** The tool declares itself read-only, and the config trusts that. */
 	readOnly?: boolean;
 	signal?: AbortSignal;
@@ -133,6 +136,7 @@ export class Censor {
 		const command = call.input.command;
 		return {
 			userMessages: this.userMessages.view(),
+			instructions: context.instructions,
 			tool: call.tool,
 			input: call.input,
 			parentTool: this.parentTool(call),

@@ -29,8 +29,8 @@ export interface RelayQuestion {
 	cwd: string;
 }
 
-/** A classifier request without the user's messages: the parent adds its own. */
-export type RelayClassifierRequest = Omit<ClassifierRequest, "userMessages" | "subagentTask">;
+/** A classifier request without the user's messages and the instruction files: the parent adds its own. */
+export type RelayClassifierRequest = Omit<ClassifierRequest, "userMessages" | "instructions" | "subagentTask">;
 
 export type RelayRequest =
 	| { op: "hello" }
